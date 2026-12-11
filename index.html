@@ -2135,10 +2135,10 @@ function productFormHtml(p){
       <div class="field"><label>Selling Price (${esc(STATE.settings.currencySymbol)}) *</label><input type="number" step="0.01" min="0" id="f_price" value="${p.sellingPrice}"></div>
     </div>
     <div class="field-row">
-      <div class="field"><label>Opening / Current Stock *</label><input type="number" step="0.01" min="0" id="f_stock" value="${p.stockQty}" ${p.id?'disabled':''}><div class="hint" id="stockCalcHint" style="margin-top:3px;font-weight:600"></div></div>
+      <div class="field"><label>Opening / Current Stock *</label><input type="number" step="0.01" min="0" id="f_stock" value="${p.stockQty}"><div class="hint" id="stockCalcHint" style="margin-top:3px;font-weight:600"></div></div>
       <div class="field"><label>Reorder Level</label><input type="number" step="0.01" min="0" id="f_reorder" value="${p.reorderLevel}"></div>
     </div>
-    ${p.id? `<div class="hint">To change stock quantity, use the "Adjust Stock" action instead — it keeps an audit log.</div>` : ''}
+    ${p.id? `<div class="hint">Changing the stock here sets the exact quantity and is recorded in the stock log (same as "Set Exact Quantity" in Adjust Stock).</div>` : ''}
     <div class="field" style="margin-top:10px">
       <label>Sell Also In <span class="hint" style="font-weight:400">(e.g. main Unit = ${esc(p.unit)}: pick Piece, choose “Smaller than ${esc(p.unit)}”, enter how many pieces are in one ${esc(p.unit)} (like 32) and give the price per piece. The app multiplies your stock by that number to get the total pieces. Tap ${iconConvert()} to set the main Selling Price from a unit's price.)</span></label>
       <div id="altUnitsBox">${renderAltUnitsBox(p.altUnits, p.unit)}</div>
@@ -2218,7 +2218,7 @@ async function saveProduct(existing){
   const dimensions = byId('f_dim').value.trim();
   const costPrice = parseFloat(byId('f_cost').value)||0;
   const sellingPrice = parseFloat(byId('f_price').value)||0;
-  const stockQty = existing? existing.stockQty : (parseFloat(byId('f_stock').value)||0);
+  const stockQty = parseFloat(byId('f_stock').value)||0;
   const reorderLevel = parseFloat(byId('f_reorder').value)||0;
   const notes = byId('f_notes').value.trim();
   const barcodeInput = (byId('f_barcode')?.value||'').trim();
@@ -2248,6 +2248,11 @@ async function saveProduct(existing){
     await logActivity('Price Change', `"${name}": ${money(existing.sellingPrice)} → ${money(sellingPrice)}`);
   }
   if(!existing) await logActivity('Add Product', `"${name}" added`);
+  const stockChanged = existing && Number(existing.stockQty) !== stockQty;
+  if(stockChanged){
+    await putRec('stockLog', {productId:existing.id, productName:name, type:'correction', qty:stockQty, resultingStock:stockQty, reason:'Edited via Inventory (was '+fmtNum(existing.stockQty)+')', date:now, branch:rec.branch||'main'});
+    await logActivity('Stock Adjustment', `"${name}" set to ${fmtNum(stockQty)} ${unit} (was ${fmtNum(existing.stockQty)}) — edited via Inventory`);
+  }
   await refreshAll();
   closeModal();
   toast(existing? 'Product updated' : 'Product added');
