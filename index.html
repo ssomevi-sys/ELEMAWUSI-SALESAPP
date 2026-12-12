@@ -2224,8 +2224,13 @@ async function saveProduct(existing){
   const barcodeInput = (byId('f_barcode')?.value||'').trim();
   if(!name){ toast('Product name is required','error'); return; }
   if(barcodeInput){
-    const dupe = STATE.products.find(x=> x.barcode===barcodeInput && (!existing || x.id!=existing.id));
-    if(dupe){ toast(`That barcode is already used by "${dupe.name}"`,'error'); return; }
+    const dupes = STATE.products.filter(x=> !x.deletedAt && x.barcode===barcodeInput && (!existing || x.id!=existing.id));
+    if(dupes.length){
+      // Same barcode on several products is allowed (e.g. same box, different sizes/wattages).
+      // Each product keeps its own record, stock and price; scanning will ask which one is meant.
+      const names = dupes.slice(0,3).map(d=>`"${d.name}"`).join(', ') + (dupes.length>3? ` and ${dupes.length-3} more` : '');
+      if(!confirm(`This barcode is already used by ${names}.\n\nShare it with this product? (Use this for sizes/variants that come with the same barcode — when scanned, the app will ask which one to pick.)`)) return;
+    }
   }
   const altUnits = collectAltUnits(unit);
   const now = new Date().toISOString();
@@ -3816,9 +3821,11 @@ function wireProductSearch(container, onSelect){
     if(!list) return;
     const q = (query||'').trim().toLowerCase();
     const branchProducts = activeProducts().filter(inBranch);
-    const matches = q? branchProducts.filter(p=>p.name.toLowerCase().includes(q)).slice(0,50) : branchProducts.slice(0,200);
+    const matches = q? branchProducts.filter(p=>p.name.toLowerCase().includes(q) || (p.barcode && p.barcode.toLowerCase()===q)).slice(0,50) : branchProducts.slice(0,200);
+    const sharedBarcodeNote = (q && branchProducts.filter(p=>p.barcode && p.barcode.toLowerCase()===q).length>1)
+      ? `<div class="prod-search-empty" style="font-weight:600">Several products share this barcode — tap the right one</div>` : '';
     const extraNote = !q && branchProducts.length>200? `<div class="prod-search-empty">Showing first 200 of ${branchProducts.length} — type 1-4 letters to narrow</div>` : '';
-    list.innerHTML = (matches.length? matches.map(p=>`<div class="prod-search-item" data-id="${p.id}">${esc(p.name)} <span class="hint">— stock ${fmtNum(p.stockQty)} ${esc(p.unit)}</span></div>`).join('')
+    list.innerHTML = sharedBarcodeNote + (matches.length? matches.map(p=>`<div class="prod-search-item" data-id="${p.id}">${esc(p.name)} <span class="hint">— stock ${fmtNum(p.stockQty)} ${esc(p.unit)}${p.dimensions? ' · '+esc(p.dimensions) : ''}</span></div>`).join('')
       : `<div class="prod-search-empty">No matching products</div>`) + extraNote;
     list.classList.add('show');
   };
@@ -3826,7 +3833,15 @@ function wireProductSearch(container, onSelect){
   // barcode, select it immediately without needing the dropdown at all.
   const trySelectByBarcode = (input, raw)=>{
     if(!raw) return false;
-    const match = activeProducts().find(p=> p.barcode && p.barcode.toLowerCase()===raw.toLowerCase());
+    const found = activeProducts().filter(p=> p.barcode && p.barcode.toLowerCase()===raw.toLowerCase());
+    // Several products can share one barcode (size variants) — don't guess, leave the list open
+    // showing just those products so the cashier taps the right one.
+    if(found.length>1){
+      const input2 = input;
+      showList(input2, raw);
+      return true;
+    }
+    const match = found[0];
     if(!match) return false;
     input.value = productLabel(match);
     input.dataset.selected = match.id;
