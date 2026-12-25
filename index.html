@@ -1095,6 +1095,8 @@ function planBarcodeSync(products){
   // 2. Annex products follow their Main Shop twin, otherwise keep their own unique barcode.
   annex.forEach(a=>{
     if(a.ownBarcode){ if(!a.barcode) changes.set(a, autoBarcode(a.id)); return; }
+    const linked = a.mainId && main.find(m=>m.id==a.mainId);
+    if(linked){ if(a.barcode!==codeOf(linked)) changes.set(a, codeOf(linked)); return; }
     let twins = (mainByKey.get(productKey(a))||[]).filter(m=>sameProduct(a,m));
     const exact = twins.filter(m=>normText(m.dimensions)===normText(a.dimensions));
     if(exact.length) twins = exact;
@@ -1112,22 +1114,96 @@ function planBarcodeSync(products){
   return [...changes].map(([product, barcode])=>({product, barcode}));
 }
 
-let barcodeSyncRunning = false;
-async function syncBarcodes(){
-  if(barcodeSyncRunning) return;
-  const changes = planBarcodeSync(STATE.products);
-  if(!changes.length) return;
-  barcodeSyncRunning = true;
-  try{
-    for(let i=0;i<changes.length;i+=400){
-      const batch = fsdb.batch();
-      const part = changes.slice(i,i+400);
-      // update() touches only the barcode, so stock and prices are never overwritten
-      part.forEach(c=> batch.update(docRefFor('products', c.product.id), {barcode:c.barcode}));
-      await trackBusy(waitForLocalWrite(batch.commit()));
-      part.forEach(c=>{ c.product.barcode = c.barcode; });
+/* Every Main Shop product also exists in the annex, with the same details, barcode and prices.
+   Stock is never copied: a new annex entry starts at 0 and existing annex stock is left alone. */
+function planMirror(products){
+  const byId_ = (a,b)=>Number(a.id)-Number(b.id);
+  const main = products.filter(p=>(p.branch||'main')==='main' && !p.deletedAt).sort(byId_);
+  const annex = products.filter(p=>p.branch==='annex').sort(byId_); // includes deleted, so they aren't re-created
+  const link = new Map(), used = new Set();
+  const pair = (m,a)=>{ link.set(m,a); used.add(a); };
+  const free = a => !used.has(a) && !a.ownBarcode;
+  main.forEach(m=>{ const a = annex.find(a=>free(a) && a.mainId==m.id); if(a) pair(m,a); });
+  const match = test => main.forEach(m=>{
+    if(link.has(m)) return;
+    const a = annex.find(a=>free(a) && !a.mainId && sameProduct(m,a) && test(m,a));
+    if(a) pair(m,a);
+  });
+  match((m,a)=>a.barcode===m.barcode && normText(a.dimensions)===normText(m.dimensions));
+  match((m,a)=>normText(a.dimensions)===normText(m.dimensions));
+  match((m,a)=>main.filter(x=>sameProduct(x,a)).length===1);
+
+  const updates = [], creates = [];
+  main.forEach(m=>{
+    const a = link.get(m);
+    if(!a){
+      if(m.annexAdded) return; // it was removed from the annex on purpose
+      creates.push({ id:Number(m.id)+5e15, mainId:m.id, branch:'annex', name:m.name, category:m.category, unit:m.unit,
+        sku:m.sku||'', dimensions:m.dimensions||'', notes:m.notes||'', barcode:m.barcode||'',
+        costPrice:m.costPrice||0, sellingPrice:m.sellingPrice||0, altUnits:m.altUnits||[],
+        reorderLevel:m.reorderLevel||0, stockQty:0, createdAt:new Date().toISOString(), updatedAt:new Date().toISOString() });
+    } else if(!a.deletedAt){
+      const f = {};
+      const set = (k,v)=>{ if(JSON.stringify(a[k])!==JSON.stringify(v)) f[k]=v; };
+      set('mainId', m.id);
+      set('name', m.name);
+      if(m.category) set('category', m.category);
+      if(m.dimensions) set('dimensions', m.dimensions);
+      // Never relabel existing stock into another unit, or price it for the wrong unit.
+      const sameUnit = normText(a.unit)===normText(m.unit);
+      if(sameUnit || !Number(a.stockQty)){
+        if(!sameUnit) set('unit', m.unit);
+        // A blank (0) Main Shop price doesn't wipe out a real annex price.
+        if(Number(m.costPrice)) set('costPrice', m.costPrice);
+        if(Number(m.sellingPrice)) set('sellingPrice', m.sellingPrice);
+        if((m.altUnits||[]).length) set('altUnits', m.altUnits);
+      }
+      if(Object.keys(f).length) updates.push({product:a, fields:f});
     }
-  }catch(e){ console.error('Barcode sync failed', e); }
+    if(!m.annexAdded) updates.push({product:m, fields:{annexAdded:true}, after:true});
+  });
+  return {updates, creates};
+}
+
+let syncPaused = false;
+let barcodeSyncRunning = false;
+async function commitInChunks(items, write){
+  for(let i=0;i<items.length;i+=400){
+    const batch = fsdb.batch();
+    items.slice(i,i+400).forEach(x=>write(batch,x));
+    await trackBusy(waitForLocalWrite(batch.commit()));
+  }
+}
+async function syncBarcodes(){
+  if(barcodeSyncRunning || syncPaused) return;
+  barcodeSyncRunning = true;
+  // update() touches only the listed fields, so stock is never overwritten
+  const update = (batch,c)=> batch.update(docRefFor('products', c.product.id), c.fields);
+  const apply = list => list.forEach(c=>Object.assign(c.product, c.fields));
+  try{
+    const codes = planBarcodeSync(STATE.products).map(c=>({product:c.product, fields:{barcode:c.barcode}}));
+    await commitInChunks(codes, update); apply(codes);
+    let {updates, creates} = planMirror(STATE.products);
+    if(creates.length){
+      // Only add annex entries when we can see the server's data, so an offline or
+      // half-loaded device can't overwrite an entry that already holds stock.
+      const snap = await fsdb.collection('products').get();
+      if(snap.metadata.fromCache){
+        const waiting = new Set(creates.map(c=>c.mainId));
+        creates = [];
+        updates = updates.filter(u=>!(u.after && waiting.has(u.product.id)));
+      } else {
+        const onServer = new Set(snap.docs.map(d=>d.id));
+        creates = creates.filter(c=>!onServer.has(String(c.id)));
+      }
+    }
+    await commitInChunks(creates, (batch,c)=> batch.set(docRefFor('products', c.id), c));
+    await commitInChunks(updates, update); apply(updates);
+    if(creates.length){
+      STATE.products = STATE.products.concat(creates).sort((a,b)=>a.name.localeCompare(b.name));
+    }
+    STATE.productsById = new Map(STATE.products.map(p=>[String(p.id), p]));
+  }catch(e){ console.error('Shop sync failed', e); }
   finally{ barcodeSyncRunning = false; }
 }
 
@@ -2201,8 +2277,8 @@ function productFormHtml(p){
       <div style="display:flex;gap:8px;align-items:center">
         <input type="text" id="f_barcode" value="${esc(p.barcode||'')}" placeholder="${p.id? 'auto-generated on save if left blank' : 'leave blank to auto-generate after saving'}" style="flex:1">
       </div>
-      ${(p.id? p.branch : STATE.currentBranch)==='annex'? `<label style="display:flex;gap:8px;align-items:center;margin-top:8px;font-weight:400"><input type="checkbox" id="f_ownBarcode" style="width:auto" ${p.ownBarcode?'checked':''}> Different from the Main Shop product — give it its own barcode</label>
-      <div class="hint">Leave unticked to use the Main Shop's barcode automatically when the name, unit and dimensions match.</div>` : ''}
+      ${(p.id? p.branch : STATE.currentBranch)==='annex'? `<label style="display:flex;gap:8px;align-items:center;margin-top:8px;font-weight:400"><input type="checkbox" id="f_ownBarcode" style="width:auto" ${p.ownBarcode?'checked':''}> Different from the Main Shop product — give it its own barcode and prices</label>
+      <div class="hint">Leave unticked to follow the Main Shop's name, barcode and prices. Change those in the Main Shop; stock is managed here.</div>` : ''}
       ${p.barcode? `<div id="barcodePreview" style="margin-top:8px;background:#fff;padding:8px;border:1px solid var(--border);border-radius:var(--radius-sm);display:inline-block"><svg id="barcodeSvg"></svg></div>` : ''}
     </div>
     <div class="field-row">
@@ -2318,6 +2394,7 @@ async function saveProduct(existing){
   Object.assign(rec, {name,category,unit,sku,dimensions,costPrice,sellingPrice,stockQty,reorderLevel,notes,altUnits,barcode:barcodeInput||rec.barcode||'',updatedAt:now});
   if(byId('f_ownBarcode')){
     rec.ownBarcode = ownBarcode;
+    if(ownBarcode) rec.mainId = null;
     // A "different" product must not share a code with anything else
     if(ownBarcode && STATE.products.some(x=>!x.deletedAt && x.id!=rec.id && x.barcode===rec.barcode)) rec.barcode = '';
   }
@@ -7482,6 +7559,8 @@ async function importBackup(e){
   let data;
   try{ data = JSON.parse(text); } catch(err){ toast('Invalid backup file','error'); return; }
   confirmDialog('Importing will replace ALL current data for BOTH shops (products, sales, prices, expenditure, stock transport, deliveries, deposits, internal use, stock transfers, supplies, customer credit, returns, unit conversions) with the contents of this backup file. Continue?', async ()=>{
+    syncPaused = true;
+    try{
     await clearStore('products'); await clearStore('sales'); await clearStore('priceHistory'); await clearStore('stockLog');
     await clearStore('expenditures'); await clearStore('stockTransport'); await clearStore('deliveries'); await clearStore('deposits');
     await clearStore('internalUsage'); await clearStore('stockTransfers'); await clearStore('supplies');
@@ -7501,6 +7580,7 @@ async function importBackup(e){
     for(const rt of data.returns||[]) await putRec('returns', rt);
     for(const uc of data.unitConversions||[]) await putRec('unitConversions', uc);
     if(data.settings) await putRec('settings', {...data.settings, key:'main'});
+    } finally { syncPaused = false; }
     await ensureSettings();
     await refreshAll();
     closeModal();
@@ -7516,10 +7596,13 @@ async function clearAllData(){
   `, `<button class="btn" data-action="closeModal">Cancel</button><button class="btn btn-danger" id="clearConfirmBtn">Erase Everything</button>`);
   byId('clearConfirmBtn').addEventListener('click', async ()=>{
     if(byId('clearConfirmInput').value.trim()!=='DELETE'){ toast('Type DELETE to confirm','error'); return; }
+    syncPaused = true;
+    try{
     await clearStore('products'); await clearStore('sales'); await clearStore('priceHistory'); await clearStore('stockLog');
     await clearStore('expenditures'); await clearStore('stockTransport'); await clearStore('deliveries'); await clearStore('deposits');
     await clearStore('internalUsage'); await clearStore('stockTransfers'); await clearStore('supplies');
     await clearStore('customerCredit'); await clearStore('returns'); await clearStore('unitConversions');
+    } finally { syncPaused = false; }
     await refreshAll();
     closeModal();
     toast('All data cleared');
