@@ -1059,6 +1059,78 @@ function startLiveSync(){
   });
 }
 
+/* ---------------- barcode sync: Main Shop -> ELEMAWUSI ANNEX ----------------
+   Same product (same name and unit, and dimensions not conflicting) = same barcode in both shops,
+   with the Main Shop's barcode taking priority. A product marked "ownBarcode" is left alone. */
+function normText(t){ return String(t||'').toLowerCase().replace(/\s+/g,' ').trim(); }
+function productKey(p){ return normText(p.name)+'|'+normText(p.unit); }
+function sameProduct(a,b){
+  const da = normText(a.dimensions), db = normText(b.dimensions);
+  return productKey(a)===productKey(b) && (!da || !db || da===db);
+}
+function isTwin(a,b){
+  if(!sameProduct(a,b)) return false;
+  return (a.ownBarcode || b.ownBarcode) ? (!!a.barcode && a.barcode===b.barcode) : true;
+}
+function autoBarcode(id){ return `200${String(id).padStart(10,'0')}`; }
+function isAutoBarcode(code){ return /^200\d{10,}$/.test(code||''); }
+
+// Works out which barcodes need to change. Returns [{product, barcode}].
+function planBarcodeSync(products){
+  const active = products.filter(p=>!p.deletedAt).slice().sort((a,b)=>Number(a.id)-Number(b.id));
+  const main = active.filter(p=>(p.branch||'main')==='main');
+  const annex = active.filter(p=>p.branch==='annex');
+  const group = list => list.reduce((m,p)=>{ const k=productKey(p); (m.get(k)||m.set(k,[]).get(k)).push(p); return m; }, new Map());
+  const mainByKey = group(main), annexByKey = group(annex);
+  const changes = new Map();
+  const codeOf = p => changes.has(p) ? changes.get(p) : (p.barcode||'');
+  const mainCodes = new Set(main.map(p=>p.barcode).filter(Boolean));
+  // 1. Every Main Shop product has a barcode (reusing the annex one if only the annex had it).
+  main.forEach(p=>{
+    if(p.barcode) return;
+    const twin = (annexByKey.get(productKey(p))||[]).find(a=>a.barcode && !a.ownBarcode && sameProduct(a,p) && !mainCodes.has(a.barcode));
+    const code = twin ? twin.barcode : autoBarcode(p.id);
+    changes.set(p, code); mainCodes.add(code);
+  });
+  // 2. Annex products follow their Main Shop twin, otherwise keep their own unique barcode.
+  annex.forEach(a=>{
+    if(a.ownBarcode){ if(!a.barcode) changes.set(a, autoBarcode(a.id)); return; }
+    let twins = (mainByKey.get(productKey(a))||[]).filter(m=>sameProduct(a,m));
+    const exact = twins.filter(m=>normText(m.dimensions)===normText(a.dimensions));
+    if(exact.length) twins = exact;
+    if(twins.length){
+      const codes = [...new Set(twins.map(codeOf))];
+      if(codes.includes(a.barcode)) return;
+      if(codes.length===1){ changes.set(a, codes[0]); return; }
+      // Several Main Shop sizes could match and the annex one has no size filled in: don't guess.
+      if(!a.barcode) changes.set(a, autoBarcode(a.id));
+      return;
+    }
+    // No Main Shop twin: a different product must not carry a Main Shop auto-generated code.
+    if(!a.barcode || (isAutoBarcode(a.barcode) && mainCodes.has(a.barcode))) changes.set(a, autoBarcode(a.id));
+  });
+  return [...changes].map(([product, barcode])=>({product, barcode}));
+}
+
+let barcodeSyncRunning = false;
+async function syncBarcodes(){
+  if(barcodeSyncRunning) return;
+  const changes = planBarcodeSync(STATE.products);
+  if(!changes.length) return;
+  barcodeSyncRunning = true;
+  try{
+    for(let i=0;i<changes.length;i+=400){
+      const batch = fsdb.batch();
+      const part = changes.slice(i,i+400);
+      // update() touches only the barcode, so stock and prices are never overwritten
+      part.forEach(c=> batch.update(docRefFor('products', c.product.id), {barcode:c.barcode}));
+      await trackBusy(waitForLocalWrite(batch.commit()));
+      part.forEach(c=>{ c.product.barcode = c.barcode; });
+    }
+  }catch(e){ console.error('Barcode sync failed', e); }
+  finally{ barcodeSyncRunning = false; }
+}
+
 /* ---------------- utils ---------------- */
 function esc(s){ return String(s??'').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function fmtNum(n){ return Number(n||0).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}); }
@@ -1474,6 +1546,7 @@ async function refreshAll(){
   // array once per row (an O(rows × boms) scan that got slow once the catalog grew).
   STATE.bomsByKitId = new Map(STATE.boms.filter(b=>b.active!==false).map(b=>[String(b.kitProductId), b]));
   STATE.productsById = new Map(STATE.products.map(p=>[String(p.id), p]));
+  await syncBarcodes();
 }
 
 let lastKnownOnline = null; // null = not yet determined
@@ -2128,6 +2201,8 @@ function productFormHtml(p){
       <div style="display:flex;gap:8px;align-items:center">
         <input type="text" id="f_barcode" value="${esc(p.barcode||'')}" placeholder="${p.id? 'auto-generated on save if left blank' : 'leave blank to auto-generate after saving'}" style="flex:1">
       </div>
+      ${(p.id? p.branch : STATE.currentBranch)==='annex'? `<label style="display:flex;gap:8px;align-items:center;margin-top:8px;font-weight:400"><input type="checkbox" id="f_ownBarcode" style="width:auto" ${p.ownBarcode?'checked':''}> Different from the Main Shop product — give it its own barcode</label>
+      <div class="hint">Leave unticked to use the Main Shop's barcode automatically when the name, unit and dimensions match.</div>` : ''}
       ${p.barcode? `<div id="barcodePreview" style="margin-top:8px;background:#fff;padding:8px;border:1px solid var(--border);border-radius:var(--radius-sm);display:inline-block"><svg id="barcodeSvg"></svg></div>` : ''}
     </div>
     <div class="field-row">
@@ -2223,8 +2298,12 @@ async function saveProduct(existing){
   const notes = byId('f_notes').value.trim();
   const barcodeInput = (byId('f_barcode')?.value||'').trim();
   if(!name){ toast('Product name is required','error'); return; }
-  if(barcodeInput){
-    const dupes = STATE.products.filter(x=> !x.deletedAt && x.barcode===barcodeInput && (!existing || x.id!=existing.id));
+  const ownBarcode = !!byId('f_ownBarcode')?.checked;
+  if(barcodeInput && !ownBarcode){
+    const branch = existing? (existing.branch||'main') : STATE.currentBranch;
+    const draft = {name, unit, dimensions};
+    // The same product in the other shop is meant to share the code, so only warn about others.
+    const dupes = STATE.products.filter(x=> !x.deletedAt && x.barcode===barcodeInput && (!existing || x.id!=existing.id) && ((x.branch||'main')===branch || !sameProduct(x, draft)));
     if(dupes.length){
       // Same barcode on several products is allowed (e.g. same box, different sizes/wattages).
       // Each product keeps its own record, stock and price; scanning will ask which one is meant.
@@ -2237,12 +2316,17 @@ async function saveProduct(existing){
   const rec = existing? {...existing} : {createdAt:now, branch: STATE.currentBranch};
   const priceChanged = existing && Number(existing.sellingPrice) !== sellingPrice;
   Object.assign(rec, {name,category,unit,sku,dimensions,costPrice,sellingPrice,stockQty,reorderLevel,notes,altUnits,barcode:barcodeInput||rec.barcode||'',updatedAt:now});
+  if(byId('f_ownBarcode')){
+    rec.ownBarcode = ownBarcode;
+    // A "different" product must not share a code with anything else
+    if(ownBarcode && STATE.products.some(x=>!x.deletedAt && x.id!=rec.id && x.barcode===rec.barcode)) rec.barcode = '';
+  }
   const savedId = await putRec('products', rec);
   if(!rec.barcode){
     // Auto-generate now that we know the product's id (needed for brand-new products).
     // Purely numeric — letters can get mistyped by some scanners if their configured keyboard
     // layout doesn't exactly match the device, while digits are universal across every layout.
-    rec.barcode = `200${String(savedId).padStart(10,'0')}`;
+    rec.barcode = autoBarcode(savedId);
     await putRec('products', rec);
   }
   if(priceChanged){
@@ -3044,9 +3128,10 @@ async function saveStockTransfer(){
   await putRec('products', sourceProduct);
 
   // find or create the matching product at the receiving shop
-  let destProduct = STATE.products.find(p=> (p.branch||'main')===toBranch
-    && p.name.trim().toLowerCase()===sourceProduct.name.trim().toLowerCase()
-    && p.unit===sourceProduct.unit);
+  const candidates = activeProducts().filter(p=> (p.branch||'main')===toBranch && isTwin(sourceProduct, p));
+  let destProduct = candidates.find(p=>p.barcode && p.barcode===sourceProduct.barcode)
+    || candidates.find(p=>normText(p.dimensions)===normText(sourceProduct.dimensions))
+    || candidates[0];
   if(destProduct){
     destProduct.stockQty = Number(destProduct.stockQty) + qty;
     destProduct.updatedAt = now;
@@ -3056,7 +3141,8 @@ async function saveStockTransfer(){
       name: sourceProduct.name, category: sourceProduct.category, unit: sourceProduct.unit, sku: sourceProduct.sku||'',
       costPrice: sourceProduct.costPrice, sellingPrice: sourceProduct.sellingPrice, reorderLevel: sourceProduct.reorderLevel,
       dimensions: sourceProduct.dimensions||'', notes: sourceProduct.notes||'',
-      stockQty: qty, branch:toBranch, createdAt:now, updatedAt:now
+      stockQty: qty, branch:toBranch, createdAt:now, updatedAt:now,
+      barcode: sourceProduct.barcode||''
     };
     const newId = await putRec('products', newDestProduct);
     newDestProduct.id = newId;
@@ -3833,7 +3919,7 @@ function wireProductSearch(container, onSelect){
   // barcode, select it immediately without needing the dropdown at all.
   const trySelectByBarcode = (input, raw)=>{
     if(!raw) return false;
-    const found = activeProducts().filter(p=> p.barcode && p.barcode.toLowerCase()===raw.toLowerCase());
+    const found = activeProducts().filter(inBranch).filter(p=> p.barcode && p.barcode.toLowerCase()===raw.toLowerCase());
     // Several products can share one barcode (size variants) — don't guess, leave the list open
     // showing just those products so the cashier taps the right one.
     if(found.length>1){
